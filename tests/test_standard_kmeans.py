@@ -425,4 +425,105 @@ def test_CUDA():
         assert torch.allclose(i1, i2)
 
 
+@pytest.mark.parametrize("normalize", ["mean", "minmax", "unit", None])
+def test_predict_after_fit_with_normalization(normalize):
+    # points fitted in (possibly normalized) coordinates must be
+    # assigned to the same clusters when predicted in original coordinates
+    K = 4
+    x, y, k, w = get_data(bs=3, n=50, d=2, k=K, add_noise=False, seed=123)
+    model = KMeans(
+        n_clusters=K,
+        normalize=normalize,
+        init_method="k-means++",
+        max_iter=300,
+        tol=1e-6,
+        verbose=False,
+    )
+    model.fit(x)
+    pred = model.predict(x)
+    # points fitted into different clusters must not collapse
+    # into the same cluster when predicted in original coordinates
+    assert torch.equal(pred, model._result.labels)
+
+
+@pytest.mark.parametrize("normalize", ["mean", "minmax", "unit", None])
+def test_predict_query_order_and_split_invariance(normalize):
+    # reordering or splitting the query points must not change any label
+    K = 4
+    x, y, k, w = get_data(bs=3, n=50, d=2, k=K, add_noise=False, seed=123)
+    model = KMeans(
+        n_clusters=K, normalize=normalize, max_iter=300, tol=1e-6, verbose=False
+    )
+    model.fit(x)
+    pred = model.predict(x)
+    # reorder
+    perm = torch.randperm(x.size(1), generator=torch.Generator().manual_seed(1))
+    pred_perm = model.predict(x[:, perm])
+    assert torch.equal(pred_perm[:, torch.argsort(perm)], pred)
+    # split
+    half = x.size(1) // 2
+    pred_split = torch.cat(
+        [model.predict(x[:, :half]), model.predict(x[:, half:])], dim=1
+    )
+    assert torch.equal(pred_split, pred)
+    # one-by-one
+    pred_single = torch.cat(
+        [model.predict(x[:, i : i + 1]) for i in range(x.size(1))], dim=1
+    )
+    assert torch.equal(pred_single, pred)
+
+
+@pytest.mark.parametrize("normalize", ["mean", "minmax", "unit", None])
+def test_fit_predict_do_not_modify_inputs(normalize):
+    K = 4
+    x, y, k, w = get_data(bs=3, n=50, d=2, k=K, add_noise=False, seed=123)
+    x_copy = x.clone()
+    model = KMeans(n_clusters=K, normalize=normalize, verbose=False)
+    model.fit(x)
+    assert torch.equal(x, x_copy)
+    centers_after_fit = model._result.centers.clone()
+    model.predict(x)
+    # predict must neither modify the queries nor the fitted centers
+    assert torch.equal(x, x_copy)
+    assert torch.equal(model._result.centers, centers_after_fit)
+
+
+def test_fit_does_not_modify_given_centers():
+    K = 4
+    x, y, k, w = get_data(bs=3, n=50, d=2, k=K, add_noise=False, seed=123)
+    centers = x[:, :K].clone()
+    centers_copy = centers.clone()
+    model = KMeans(n_clusters=K, num_init=1, verbose=False)
+    model.fit(x, centers=centers)
+    assert torch.equal(centers, centers_copy)
+
+
+def test_predict_chunking_consistency_and_ties():
+    # force chunked prediction and require bit-identical labels,
+    # including the argmin tie-breaking (first/lower index wins)
+    K = 4
+    x, y, k, w = get_data(bs=3, n=50, d=2, k=K, add_noise=False, seed=123)
+    model = KMeans(n_clusters=K, max_iter=300, tol=1e-6, verbose=False)
+    model.fit(x)
+    # duplicate a fitted center to produce exact distance ties
+    centers = model._result.centers.clone()
+    centers[:, 1] = centers[:, 0]
+    model._result = model._result._replace(centers=centers)
+    old = KMeans.PREDICT_CHUNK_BYTES
+    try:
+        pred_full = model.predict(x)
+        KMeans.PREDICT_CHUNK_BYTES = 64  # force many small chunks
+        pred_chunked = model.predict(x)
+    finally:
+        KMeans.PREDICT_CHUNK_BYTES = old
+    assert torch.equal(pred_full, pred_chunked)
+    # wherever the tied centers win, the lower index must be selected
+    dist = model._pairwise_distance(x, centers[:, None, :, :]).squeeze(1)
+    tied_win = (dist[..., 0] == dist[..., 1]) & (
+        dist[..., :2] <= dist[..., 2:].min(dim=-1, keepdim=True).values
+    ).all(-1)
+    assert tied_win.any()
+    assert (pred_full[tied_win] == 0).all()
+
+
 # TODO: test against sklearn including normalization

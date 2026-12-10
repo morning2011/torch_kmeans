@@ -57,6 +57,9 @@ class KMeans(nn.Module):
 
     INIT_METHODS = ["rnd", "k-means++"]
     NORM_METHODS = ["mean", "minmax", "unit"]
+    # memory budget (bytes) for temporary tensors of a
+    # single chunk during batched prediction
+    PREDICT_CHUNK_BYTES = 16 * 1024**2
 
     def __init__(
         self,
@@ -89,6 +92,7 @@ class KMeans(nn.Module):
         self.eps = None
         self._k_max = None
         self._result = None
+        self._norm_stats = None
 
     @property
     def is_fitted(self) -> bool:
@@ -238,7 +242,9 @@ class KMeans(nn.Module):
                 f"instead of "
                 f"({bs}, {self.num_init}, {self._k_max}, {d})."
             )
-        return centers.contiguous().to(dtype=dtype, device=device)
+        # clone to never modify the tensor provided by the caller
+        # (the clustering procedure masks invalid centers in-place)
+        return centers.contiguous().to(dtype=dtype, device=device).clone()
 
     def forward(
         self,
@@ -266,7 +272,13 @@ class KMeans(nn.Module):
 
         # normalize input
         if self.normalize is not None:
-            x = self._normalize(x, self.normalize, self.eps)
+            # keep statistics of the fitted point cloud so that the
+            # exact same transformation can be applied to query points
+            # when predicting after fitting
+            self._norm_stats = self._norm_statistics(x, self.normalize)
+            x = self._normalize(x, self.normalize, self.eps, stats=self._norm_stats)
+        else:
+            self._norm_stats = None
         # init centers
         if centers is None:
             centers = self._center_init(x, k, **kwargs)
@@ -309,8 +321,15 @@ class KMeans(nn.Module):
         self._result = self(x, k=k, centers=centers, **kwargs)
         return self
 
+    @torch.no_grad()
     def predict(self, x: Tensor, **kwargs) -> LongTensor:
         """Predict the closest cluster each sample in X belongs to.
+
+        If the model was fitted with a normalization method, the same
+        transformation (using the statistics of the fitted point cloud)
+        is applied to the query points before assignment, so that queries
+        are always compared to the fitted centers in the coordinate
+        system in which they were fitted.
 
         Args:
             x: input features/coordinates (BS, N, D)
@@ -322,9 +341,27 @@ class KMeans(nn.Module):
         """
         assert self.is_fitted
         x = self._check_x(x)
-        return self._assign(
-            x, centers=self._result.centers[:, None, :, :], **kwargs
-        ).squeeze(1)
+        if self.normalize is not None:
+            x = self._normalize(x, self.normalize, self.eps, stats=self._norm_stats)
+        centers = self._result.centers[:, None, :, :]
+        # Assign in chunks over the samples to bound the peak memory of
+        # the pairwise distance computation. The assignment of each
+        # sample is independent of all other samples, so neither
+        # chunking nor reordering of the queries changes any label
+        # (including the argmin tie-breaking behavior).
+        bs, n, d = x.shape
+        num_init, k_max = centers.size(1), centers.size(2)
+        # the pairwise distance computation materializes a constant
+        # number of (BS * num_init * N * K, D) temporaries per chunk
+        bytes_per_sample = 2 * bs * num_init * k_max * d * x.element_size()
+        chunk = max(1, self.PREDICT_CHUNK_BYTES // max(1, bytes_per_sample))
+        if chunk >= n:
+            return self._assign(x, centers=centers, **kwargs).squeeze(1)
+        labels = [
+            self._assign(x[:, i : i + chunk], centers=centers, **kwargs).squeeze(1)
+            for i in range(0, n, chunk)
+        ]
+        return torch.cat(labels, dim=1)
 
     def fit_predict(
         self,
@@ -360,25 +397,52 @@ class KMeans(nn.Module):
             raise ValueError(f"unknown initialization method: {self.init_method}.")
 
     @staticmethod
-    def _normalize(x: Tensor, normalize: str, eps: float = 1e-8):
+    def _norm_statistics(x: Tensor, normalize: str) -> Union[Tensor, Any]:
+        """Compute the statistics of a (fitted) point cloud which are
+        required to apply the exact same normalization to new query points.
+
+        - mean: per-instance sample mean over the points (BS, 1, D)
+        - minmax/unit: act pointwise and do not require statistics
+
+        """
+        if normalize == "mean":
+            return x.mean(dim=1, keepdim=True)
+        return None
+
+    @staticmethod
+    def _normalize(
+        x: Tensor,
+        normalize: str,
+        eps: float = 1e-8,
+        stats: Optional[Tensor] = None,
+    ) -> Tensor:
         """Normalize input samples x according to specified method:
 
         - mean: subtract sample mean
         - minmax: min-max normalization subtracting sample min and divide by sample max
         - unit: normalize x to lie on D-dimensional unit sphere
 
+        Never modifies the input tensor. If `stats` are provided
+        (as computed by `_norm_statistics` on the fitted point cloud),
+        they are used instead of statistics derived from `x`, so that
+        query points are transformed exactly like the fitted points
+        independent of how the queries are grouped or ordered.
+
         """
         if normalize == "mean":
-            x -= x.mean(dim=1)[:, None, :]
+            loc = x.mean(dim=1, keepdim=True) if stats is None else stats
+            x = x - loc
         elif normalize == "minmax":
-            x -= x.min(-1, keepdims=True).values  # type: ignore
-            x /= x.max(-1, keepdims=True).values  # type: ignore
+            x = x - x.min(-1, keepdims=True).values  # type: ignore
+            x = x / x.max(-1, keepdims=True).values  # type: ignore
         elif normalize == "unit":
             # normalize x to unit sphere
             z_msk = x == 0
             x = x.clone()
             x[z_msk] = eps
-            x = torch.diag_embed(1.0 / (torch.norm(x, p=2, dim=-1))) @ x
+            # equivalent to diag_embed(1 / norm) @ x but with O(N*D)
+            # instead of O(N^2) memory
+            x = x * (1.0 / torch.norm(x, p=2, dim=-1)).unsqueeze(-1)
         else:
             raise ValueError(f"unknown normalization type {normalize}.")
         return x
