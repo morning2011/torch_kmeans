@@ -1,5 +1,5 @@
 #
-from .clustering import ConstrainedKMeans, KMeans, SoftKMeans
+from .clustering import ConstrainedKMeans, KMeans, KNN, SoftKMeans
 from .utils import ClusterResult, CosineSimilarity, DotProductSimilarity, LpDistance
 
 __all__ = [
