@@ -72,9 +72,40 @@ Highlights
 - SoftKMeans is a fully differentiable clustering procedure and
   can readily be used in a PyTorch neural network model which requires backpropagation.
 - Unit tested against the scikit-learn KMeans implementation.
+- Reproducible per-cloud randomized initialization via identities
+  (``ids``): the same cloud with the same random configuration yields the same
+  initialization, multi-start best inertia and labels even after re-batching.
 - GPU execution enables very fast computation even for
   large batch size or very high dimensional feature spaces
   (see `speed comparison <https://github.com/jokofa/torch_kmeans/tree/master/examples/notebooks/speed_comparison.ipynb>`_)
+
+Identity based replay
+=====================
+Randomized center initialization is seeded once per batch by default, so the
+draws of one point cloud depend on its batch position and on the other clouds
+in the same call. Pass one identity per cloud via ``ids`` to make each cloud's
+random process reproducible on its own:
+
+.. code-block:: python
+
+   import torch
+   from torch_kmeans import KMeans
+
+   model = KMeans(init_method="k-means++", n_clusters=4, num_init=8, seed=123)
+   x = torch.randn((4, 20, 2))       # (BS, N, D)
+   ids = [101, 102, 103, 104]        # one identity per point cloud
+
+   res_a = model(x, k=4, ids=ids)    # e.g. batch of 4 clouds
+   res_b = model(x[2:3], k=4, ids=ids[2:3])  # the same cloud on its own
+   # res_b.labels[0] == res_a.labels[2] and the best inertia is identical
+
+With ``ids`` the initialization, the selection of the best restart and the
+resulting cluster assignment of a cloud are independent of its batch position,
+of the batch size and of which other clouds take part. Identities only key a
+private random stream (per cloud) and do not change the sampling law of the
+selected ``init_method``; the caller's global random state is never advanced or
+consumed. All init methods (``rnd``, ``k-means++``, ``ckm++``) follow this
+semantics, and calls without ``ids`` keep the previous batch-wide behavior.
 
 Installation
 =============

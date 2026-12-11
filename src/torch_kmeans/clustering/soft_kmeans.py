@@ -20,6 +20,10 @@ class SoftKMeans(KMeans):
     Paper:
         Wilder et al., "End to End Learning and Optimization on Graphs" (NeurIPS'2019)
 
+    Identities (``ids``) are supported for identity based replay of the
+    randomized initialization and of the random fallback assignment; see
+    :class:`torch_kmeans.KMeans` for the semantics.
+
     Args:
         init_method: Method to initialize cluster centers: ['rnd', 'topk']
                         (default: 'rnd')
@@ -81,7 +85,12 @@ class SoftKMeans(KMeans):
             )
 
     def _cluster(
-        self, x: Tensor, centers: Tensor, k: LongTensor, **kwargs
+        self,
+        x: Tensor,
+        centers: Tensor,
+        k: LongTensor,
+        ids: Optional[list] = None,
+        **kwargs,
     ) -> Tuple[Tensor, Tensor, Tensor, Union[Tensor, Any]]:
         """
         Run soft version of Lloyd's k-means algorithm.
@@ -90,6 +99,10 @@ class SoftKMeans(KMeans):
             x: (BS, N, D)
             centers: (BS, num_init, k_max, D)
             k: (BS, )
+            ids: optional list of per-instance identity keys. If given, the
+                random fallback assignment for instances whose distance to
+                all centers is identical is drawn from the instance's
+                private identity keyed random stream.
 
         """
         bs, n, d = x.size()
@@ -98,6 +111,41 @@ class SoftKMeans(KMeans):
         k_max_range = torch.arange(k_max, device=x.device)[None, :].expand(bs, -1)
         k_mask = k_max_range >= k[:, None]
         k_mask = k_mask[:, None, :].expand(bs, self.num_init, -1)
+
+        if ids is not None:
+            # identity based replay: process each cloud with exactly its own
+            # number of clusters (no batch-wide padding). Padded centers can
+            # otherwise leak into the softmax normalization and make a
+            # cloud's result depend on the batch's k_max. Results are padded
+            # back to the batch shape afterwards.
+            per_cloud = []
+            gens = self._cloud_generators(ids, x.device)
+            for i in range(bs):
+                res = self._cluster_single(
+                    x[i : i + 1],
+                    centers[i : i + 1, :, : int(k[i].item())],
+                    k[i : i + 1],
+                    gens[i],
+                )
+                per_cloud.append(res)
+            labels = torch.stack([r[0][0] for r in per_cloud])
+            ctr = torch.zeros(
+                (bs, k_max, d), dtype=x.dtype, device=x.device
+            )
+            for i in range(bs):
+                nc = int(k[i].item())
+                ctr[i, :nc] = per_cloud[i][1][0]
+            dist = torch.full(
+                (bs, n, k_max), float("-inf"), dtype=x.dtype, device=x.device
+            )
+            soft = torch.zeros(
+                (bs, n, k_max), dtype=x.dtype, device=x.device
+            )
+            for i in range(bs):
+                nc = int(k[i].item())
+                dist[i, :, :nc] = per_cloud[i][2][0]
+                soft[i, :, :nc] = per_cloud[i][3][0]
+            return (labels, ctr, dist, soft)
 
         # run soft k-means to convergence
         with torch.no_grad():
@@ -174,6 +222,106 @@ class SoftKMeans(KMeans):
                 generator=gen,
                 device=x.device,
             )
+        return (c_assign, centers, dist, soft_assignment)
+
+    def _cluster_single(
+        self,
+        x: Tensor,
+        centers: Tensor,
+        k: LongTensor,
+        gen: Optional[torch.Generator] = None,
+    ) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Run soft k-means for a single point cloud without batch padding.
+
+        This is the same procedure as the batched :meth:`_cluster`, but the
+        cloud is processed with exactly its own number of clusters so that no
+        padded centers can influence the softmax normalization. Used for
+        identity based replay, where a cloud's result must not depend on the
+        other clouds in the batch.
+
+        Args:
+            x: (1, N, D)
+            centers: (1, num_init, k, D)
+            k: (1, )
+            gen: optional private generator for the random fallback
+                assignment (identity keyed stream)
+
+        Returns:
+            (labels, centers, dist, soft_assignment), each without the
+            num_init dimension
+        """
+        bs, n, d = x.size()
+        k_max = torch.max(k).cpu().item()
+        k_max_range = torch.arange(k_max, device=x.device)[None, :].expand(bs, -1)
+        k_mask = k_max_range >= k[:, None]
+        k_mask = k_mask[:, None, :].expand(bs, self.num_init, -1)
+
+        # run soft k-means to convergence
+        with torch.no_grad():
+            for i in range(self.max_iter):
+                centers[k_mask] = 0
+                old_centers = centers.clone()
+                centers = self._cluster_iter(x, centers)
+                if self.tol is not None:
+                    shift = self._calculate_shift(centers, old_centers, p=self.p_norm)
+                    if (shift < self.tol).all():
+                        break
+
+        if self.num_init > 1:
+            centers[k_mask] = 0
+            dist = self._pairwise_distance(x, centers)
+            dist[k_mask[:, :, None, :].expand(bs, self.num_init, n, -1)] = float("-inf")
+            best_init = torch.argmax(dist.sum(-1).sum(-1), dim=-1)
+            b_idx = torch.arange(bs, device=x.device)
+            centers = centers[b_idx, best_init].unsqueeze(1)
+            k_mask = k_mask[b_idx, best_init].unsqueeze(1)
+
+        # enable (approx.) grad computation in final iteration
+        with torch.enable_grad():
+            centers[k_mask] = 0
+            centers = self._cluster_iter(x, centers.detach().clone())
+            centers[k_mask] = 0
+            dist = self._pairwise_distance(x, centers)
+            dist = dist.clone()
+            dist[k_mask[:, :, None, :].expand(bs, 1, n, -1)] = float("-inf")
+            soft_assignment = torch.softmax(self.temp * dist, dim=-1)
+
+        dist = dist.squeeze(1)
+        centers = centers.squeeze(1)
+        soft_assignment = soft_assignment.squeeze(1)
+
+        # hard assignment via argmax of similarity value to each cluster center
+        c_assign = torch.argmax(dist, dim=-1).squeeze(1)
+        all_same = (c_assign == c_assign[:, 0].unsqueeze(-1)).all(-1)
+        if all_same.any():
+            warn(
+                f"Distance to all cluster centers is the same for instance(s) "
+                f"with idx: {all_same.nonzero().squeeze().cpu().numpy().tolist()}. "
+                f"Assignment will be random!"
+            )
+            if gen is not None:
+                same_dist = dist[all_same]
+                c_assign[all_same] = torch.randint(
+                    low=0,
+                    high=k_max,
+                    size=same_dist.shape[:-1],
+                    generator=gen,
+                    device=x.device,
+                )
+            else:
+                if self.seed is not None:
+                    seed_gen = torch.Generator(device=x.device)
+                    seed_gen.manual_seed(self.seed)
+                else:
+                    seed_gen = None
+                same_dist = dist[all_same]
+                c_assign[all_same] = torch.randint(
+                    low=0,
+                    high=k_max,
+                    size=same_dist.shape[:-1],
+                    generator=seed_gen,
+                    device=x.device,
+                )
         return (c_assign, centers, dist, soft_assignment)
 
     def _cluster_iter(self, x: Tensor, centers: Tensor) -> Tensor:

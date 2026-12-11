@@ -1,5 +1,5 @@
 #
-from typing import Any, Optional, Tuple, Union
+from typing import Any, Optional, Sequence, Tuple, Union
 from warnings import warn
 
 # import numpy as np
@@ -27,6 +27,10 @@ class ConstrainedKMeans(KMeans):
          "Improved k-means algorithm for capacitated clustering problem."
          INFOCOMP Journal of Computer Science 8.4 (2009)
 
+    Identities (``ids``) are supported for identity based replay of the
+    randomized initialization (``rnd``, ``k-means++``, ``ckm++``); the
+    deterministic ``topk`` init is unaffected. See
+    :class:`torch_kmeans.KMeans` for the semantics.
 
     Args:
         init_method: Method to initialize cluster centers:
@@ -160,25 +164,38 @@ class ConstrainedKMeans(KMeans):
         )
 
     @torch.no_grad()
-    def _center_init(self, x: Tensor, k: LongTensor, **kwargs):
+    def _center_init(
+        self, x: Tensor, k: LongTensor, ids: Optional[list] = None, **kwargs
+    ):
         if self.init_method == "rnd":
-            return self._init_rnd(x, k)
+            return self._init_rnd(x, k, ids=ids)
         elif self.init_method == "k-means++":
-            return self._init_plus(x, k)
+            return self._init_plus(x, k, ids=ids)
         elif self.init_method == "topk":
             return self._init_topk(x, k, **kwargs)
         elif self.init_method == "ckm++":
-            return self._init_ckm_plus(x, k, **kwargs)
+            return self._init_ckm_plus(x, k, ids=ids, **kwargs)
         else:
             raise ValueError(f"unknown initialization method: {self.init_method}.")
 
-    def _init_topk(self, x: Tensor, k: LongTensor, weights: Tensor, **kwargs) -> Tensor:
+    def _init_topk(
+        self,
+        x: Tensor,
+        k: LongTensor,
+        weights: Tensor,
+        ids: Optional[list] = None,
+        **kwargs,
+    ) -> Tensor:
         """Choose k nodes with largest weights as initial centers.
+
+        This method is deterministic; ``ids`` is accepted for a uniform
+        interface with the randomized init methods but has no effect.
 
         Args:
             x: (BS, N, D)
             k: (BS, )
             weights: (BS, N)
+            ids: optional list of per-instance identity keys (unused)
 
         Returns:
             centers: (BS, num_init, k, D)
@@ -198,7 +215,12 @@ class ConstrainedKMeans(KMeans):
         ).view(bs, self.num_init, k_max, d)
 
     def _init_ckm_plus(
-        self, x: Tensor, k: LongTensor, weights: Tensor, **kwargs
+        self,
+        x: Tensor,
+        k: LongTensor,
+        weights: Tensor,
+        ids: Optional[list] = None,
+        **kwargs,
     ) -> Tensor:
         """Choose initial centers via adapted k-means++ method
         which also considers the weights.
@@ -206,6 +228,9 @@ class ConstrainedKMeans(KMeans):
         Args:
             x: (BS, N, D)
             k: (BS, )
+            weights: (BS, N)
+            ids: optional list of per-instance identity keys. If given, each
+                cloud draws from a private identity keyed random stream.
 
         Returns:
             centers: (BS, num_init, k, D)
@@ -213,6 +238,9 @@ class ConstrainedKMeans(KMeans):
         """
         bs, n, d = x.size()
         k_max = torch.max(k).cpu().item()
+
+        if ids is not None:
+            return self._init_ckm_plus_ids(x, k, k_max, weights, ids)
 
         if self.seed is not None:
             # make random init reproducible independent of current iteration,
@@ -271,6 +299,65 @@ class ConstrainedKMeans(KMeans):
 
         return centers.view(bs, self.num_init, k_max, d)
 
+    def _init_ckm_plus_ids(
+        self,
+        x: Tensor,
+        k: LongTensor,
+        k_max: int,
+        weights: Tensor,
+        ids: Sequence[bytes],
+    ) -> Tensor:
+        """Weighted k-means++ initialization with a private stream per cloud.
+
+        Implements exactly the same sampling procedure as
+        :meth:`_init_ckm_plus` (uniform choice of the first center and
+        weight times distance squared weighted choice of the remaining
+        centers), but draws for each point cloud from a generator seeded
+        only by that cloud's identity. Each cloud only draws as many centers
+        as its own ``k`` and pads the remaining slots, so neither the draws
+        nor the consumed random state depend on the rest of the batch.
+        """
+        bs, n, d = x.size()
+        assert n > self.num_init, (
+            f"Number of samples must be larger than <num_init> "
+            f"but got {n} <= {self.num_init}"
+        )
+        gens = self._cloud_generators(ids, x.device)
+        centers = torch.zeros(
+            (bs, self.num_init, k_max, d), dtype=x.dtype, device=x.device
+        )
+        uniform = torch.empty(n, device=x.device, dtype=x.dtype).fill_(1 / n)
+        for i in range(bs):
+            nc_total = int(k[i].item())
+            gen = gens[i]
+            x_i = x[i]  # (n, d)
+            x_3d = x_i.unsqueeze(0)  # (1, n, d)
+            w_i = weights[i]  # (n,)
+            idx = torch.multinomial(
+                uniform,
+                num_samples=self.num_init,
+                replacement=False,
+                generator=gen,
+            )  # (num_init,)
+            centers[i, :, 0] = x_i.gather(index=idx[:, None].expand(-1, d), dim=0)
+            msk = torch.zeros(
+                (self.num_init, n, nc_total), dtype=torch.bool, device=x.device
+            )
+            msk[torch.arange(self.num_init, device=x.device), idx, 0] = True
+            for nc in range(1, nc_total):
+                dist = self._pairwise_distance(
+                    x_3d, centers[i : i + 1, :, :nc]
+                ).view(self.num_init, n, nc)
+                pot = w_i[None, :, None].expand(self.num_init, n, nc) * dist**2
+                pot[msk[:, :, :nc]] = 0
+                pot = pot.min(dim=-1).values
+                idx = torch.multinomial(pot, 1, generator=gen).view(self.num_init)
+                centers[i, :, nc] = x_i.gather(
+                    index=idx[:, None].expand(-1, d), dim=0
+                )
+                msk[torch.arange(self.num_init, device=x.device), idx, nc] = True
+        return centers
+
     def _get_kmask(self, k: Tensor, num_init: int = 1) -> Tuple[Tensor, Tensor]:
         """Compute mask of number of clusters k for centers of each instance."""
         bs = k.size(0)
@@ -283,7 +370,13 @@ class ConstrainedKMeans(KMeans):
 
     @torch.no_grad()
     def _cluster(
-        self, x: Tensor, centers: Tensor, k: LongTensor, weights: Tensor, **kwargs
+        self,
+        x: Tensor,
+        centers: Tensor,
+        k: LongTensor,
+        weights: Tensor,
+        ids: Optional[list] = None,
+        **kwargs,
     ) -> Tuple[Tensor, Tensor, Tensor, Union[Tensor, Any]]:
         """
         Execute main algorithm.
@@ -293,6 +386,9 @@ class ConstrainedKMeans(KMeans):
             centers: (BS, num_init, k_max, D)
             k: (BS, )
             weights: normalized weights w.r.t. constraint of 1.0 (BS, N, )
+            ids: optional list of per-instance identity keys (identity based
+                init replay happens before this step; accepted for interface
+                uniformity).
 
         """
         weights = self._check_weights(
@@ -306,17 +402,40 @@ class ConstrainedKMeans(KMeans):
         )
         k_mask, k_max_range = self._get_kmask(k, num_init=self.num_init)
 
+        # With identity based replay each (instance, init) pair converges on
+        # its own, so its result does not depend on how long other instances
+        # in the batch keep iterating.
+        done = torch.zeros((bs, self.num_init), dtype=torch.bool, device=x.device)
+        per_entry_stop = ids is not None and self.tol is not None
+
         for i in range(self.max_iter):
+            if per_entry_stop and done.all():
+                break
             centers[k_mask] = float("inf")
             old_centers = centers.clone()
             # get cluster assignments
             c_assign = self._assign(x, centers, weights, k_mask)
             # update cluster centers
-            centers = group_by_label_mean(x, c_assign, k_max_range)
+            new_centers = group_by_label_mean(x, c_assign, k_max_range)
+            if per_entry_stop:
+                # freeze entries which already converged in a previous step
+                new_centers[done] = old_centers[done]
+            centers = new_centers
             if self.tol is not None:
                 # calculate center shift
                 shift = self._calculate_shift(centers, old_centers, p=self.p_norm)
-                if (shift < self.tol).all():
+                if per_entry_stop:
+                    done = done | (shift < self.tol)
+                    if done.all():
+                        if self.verbose:
+                            print(
+                                f"Full batch converged at iteration "
+                                f"{i + 1}/{self.max_iter} "
+                                f"with center shifts: "
+                                f"\n{shift.view(-1, self.num_init).mean(-1)}."
+                            )
+                        break
+                elif (shift < self.tol).all():
                     if self.verbose:
                         print(
                             f"Full batch converged at iteration "

@@ -1,5 +1,7 @@
 #
-from typing import Any, Optional, Tuple, Union
+import hashlib
+import operator
+from typing import Any, Optional, Sequence, Tuple, Union
 from warnings import warn
 
 import torch
@@ -32,6 +34,26 @@ class KMeans(nn.Module):
         - https://scikit-learn.org/stable/modules/generated/sklearn.cluster.KMeans.html
         - https://github.com/overshiki/kmeans_pytorch
 
+    Identity based replay
+    ---------------------
+    Randomized center initialization is, by default, seeded once for the
+    whole batch. Consequently the random draws of one point cloud depend on
+    its position in the batch and on which other point clouds are processed
+    together with it, so moving a cloud to another batch changes its
+    initialization (and therefore its multi-start best inertia and labels).
+
+    Passing an ``ids`` argument with one identity per point cloud enables
+    identity based replay instead: every cloud gets its own random stream
+    derived from the model's ``seed`` and its identity only. The same
+    identity with the same random configuration therefore reproduces the
+    exact same initialization, multi-start selection and cluster assignment,
+    independent of the batch position, batch size or which other clouds take
+    part in the computation. The identity only keys the random stream; it
+    does not change the sampling distribution of the selected init method
+    (e.g. uniform sampling for ``'rnd'`` and distance weighted sampling for
+    ``'k-means++'``). All random draws use private ``torch.Generator``
+    instances, so neither the caller's global random state is advanced nor
+    consumed. Calls without ``ids`` keep the previous batch-wide behavior.
 
     Args:
             init_method: Method to initialize cluster centers ['rnd', 'k-means++']
@@ -57,6 +79,19 @@ class KMeans(nn.Module):
 
     INIT_METHODS = ["rnd", "k-means++"]
     NORM_METHODS = ["mean", "minmax", "unit"]
+    # accepted keyword aliases for the per-instance identities of a batch
+    ID_KWARGS = (
+        "sample_ids",
+        "sample_id",
+        "instance_ids",
+        "point_ids",
+        "point_cloud_ids",
+        "cloud_ids",
+        "ident",
+        "identity",
+        "identifiers",
+        "id",
+    )
 
     def __init__(
         self,
@@ -105,6 +140,138 @@ class KMeans(nn.Module):
         if not self.is_fitted:
             return None
         return self._result.k
+
+    def _resolve_ids(self, ids, kwargs: dict):
+        """Extract the optional per-instance identities from a call.
+
+        Identities can either be passed explicitly as ``ids`` or through one
+        of the accepted keyword aliases (e.g. ``sample_ids``). They are
+        removed from ``kwargs`` so that they are never forwarded to the
+        distance functions.
+        """
+        aliases = [key for key in self.ID_KWARGS if key in kwargs]
+        if ids is not None and aliases:
+            raise ValueError(
+                f"Identities were provided more than once: as `ids` and as "
+                f"`{aliases[0]}`. Please use a single argument."
+            )
+        if len(aliases) > 1:
+            raise ValueError(
+                f"Identities were provided more than once via the aliases "
+                f"{aliases}. Please use a single argument."
+            )
+        if aliases:
+            ids = kwargs.pop(aliases[0])
+        return ids
+
+    @staticmethod
+    def _identity_key(ident) -> bytes:
+        """Map a single identity to a stable, type preserving byte key.
+
+        Python's built-in ``hash`` is salted per process and therefore not
+        suitable for reproducible seeds. Integer-like objects (including
+        numpy integers) are kept separate from floats and strings so that
+        e.g. ``1``, ``1.0`` and ``"1"`` are distinct identities.
+        """
+        if isinstance(ident, bytes):
+            return b"b:" + ident
+        if isinstance(ident, str):
+            return b"s:" + ident.encode("utf-8")
+        if isinstance(ident, bool):
+            return b"i:" + str(int(ident)).encode("ascii")
+        # integer-like (python int, numpy integer, objects with __index__)
+        try:
+            return b"i:" + str(operator.index(ident)).encode("ascii")
+        except TypeError:
+            pass
+        if isinstance(ident, float):
+            return b"f:" + repr(ident).encode("ascii")
+        return b"r:" + repr(ident).encode("utf-8")
+
+    def _identity_seed(self, key: bytes) -> int:
+        """Derive a reproducible 63 bit generator seed from an identity key.
+
+        The seed depends only on the model's random configuration (``seed``)
+        and the identity itself, never on the batch composition or position.
+        Setting ``seed=None`` therefore does not make identity based init
+        random across calls: the identity is itself the reproducibility key.
+        """
+        base = self.seed if self.seed is not None else 0
+        h = hashlib.blake2b(digest_size=8)
+        h.update(b"torch_kmeans/identity-init")
+        h.update(b"|seed=")
+        h.update(str(base).encode("ascii"))
+        h.update(b"|id=")
+        h.update(key)
+        return int.from_bytes(h.digest(), "little") & ((1 << 63) - 1)
+
+    def _check_ids(self, ids, dims: Tuple) -> Optional[list]:
+        """Check and convert per-instance identities to a list of keys.
+
+        Args:
+            ids: one identity per instance of the batch, or None
+            dims: shape of the input batch (BS, N, D)
+
+        Returns:
+            list of identity keys or None
+        """
+        if ids is None:
+            return None
+        bs = dims[0]
+        if isinstance(ids, Tensor):
+            if ids.dim() != 1:
+                if ids.numel() == bs:
+                    ids = ids.reshape(-1)
+                elif ids.dim() == 0:
+                    ids = ids.reshape(1)
+                else:
+                    raise ValueError(
+                        f"ids should be a 1-D tensor of length {bs}, "
+                        f"but got shape {tuple(ids.shape)}."
+                    )
+            if ids.size(0) != bs:
+                raise ValueError(
+                    f"number of identities ({ids.size(0)}) must match the "
+                    f"batch size ({bs})."
+                )
+            values = [v.item() for v in ids.detach().cpu()]
+        else:
+            if isinstance(ids, (str, bytes)):
+                raise TypeError(
+                    "ids has to be a sequence with one identity per instance, "
+                    "not a single string/bytes."
+                )
+            try:
+                values = list(ids)
+            except TypeError:
+                raise TypeError(
+                    "ids has to be a sequence with one identity per instance "
+                    f"or a torch.Tensor, but got {type(ids)}."
+                )
+            if len(values) != bs:
+                raise ValueError(
+                    f"number of identities ({len(values)}) must match the "
+                    f"batch size ({bs})."
+                )
+        return [self._identity_key(v) for v in values]
+
+    def _cloud_generators(
+        self, ids: Sequence[bytes], device: torch.device
+    ) -> list:
+        """Create one private ``torch.Generator`` per point cloud.
+
+        Each generator is seeded only from the cloud's identity (and the
+        model's random configuration), so a cloud's random process is
+        identical no matter which other clouds are processed together with
+        it. Using private generators also leaves the caller's global random
+        state untouched.
+        """
+        gens = []
+        for key in ids:
+            gen = torch.Generator(device=device)
+            gen.manual_seed(self._identity_seed(key))
+            gens.append(gen)
+        return gens
 
     def _check_params(self):
         if self.init_method not in self.INIT_METHODS:
@@ -245,6 +412,7 @@ class KMeans(nn.Module):
         x: Tensor,
         k: Optional[Union[LongTensor, Tensor, int]] = None,
         centers: Optional[Tensor] = None,
+        ids=None,
         **kwargs,
     ) -> ClusterResult:
         """torch.nn like forward pass.
@@ -254,6 +422,14 @@ class KMeans(nn.Module):
             k: optional batch of (possibly different)
                 numbers of clusters per instance (BS, )
             centers: optional batch of initial centers to use (BS, K, D)
+            ids: optional identities, one per point cloud in the batch. If
+                given, randomized initialization is replayed per identity
+                (see class documentation): the same identity with the same
+                random configuration yields the same initialization,
+                multi-start best inertia and cluster assignment regardless
+                of batch position or batch composition. Random draws use
+                private generators and never touch the caller's global
+                random state.
             **kwargs: additional kwargs for initialization or cluster procedure
 
         Returns:
@@ -263,19 +439,21 @@ class KMeans(nn.Module):
         x = self._check_x(x)
         x_ = x
         k = self._check_k(k, dims=x.shape, device=x.device)
+        ids = self._resolve_ids(ids, kwargs)
+        id_keys = self._check_ids(ids, dims=x.shape)
 
         # normalize input
         if self.normalize is not None:
             x = self._normalize(x, self.normalize, self.eps)
         # init centers
         if centers is None:
-            centers = self._center_init(x, k, **kwargs)
+            centers = self._center_init(x, k, ids=id_keys, **kwargs)
         centers = self._check_centers(
             centers, dims=x.shape, dtype=x.dtype, device=x.device
         )
 
         labels, new_centers, inertia, soft_assign = self._cluster(
-            x, centers, k, **kwargs
+            x, centers, k, ids=id_keys, **kwargs
         )
         return ClusterResult(
             labels=labels,  # type: ignore
@@ -292,6 +470,7 @@ class KMeans(nn.Module):
         x: Tensor,
         k: Optional[Union[LongTensor, Tensor, int]] = None,
         centers: Optional[Tensor] = None,
+        ids=None,
         **kwargs,
     ) -> nn.Module:
         """Compute cluster centers and predict cluster index for each sample.
@@ -301,19 +480,25 @@ class KMeans(nn.Module):
             k: optional batch of (possibly different)
                 numbers of clusters per instance (BS, )
             centers: optional batch of initial centers to use (BS, K, D)
+            ids: optional identities for identity based replay of the
+                randomized initialization (see :meth:`forward`)
             **kwargs: additional kwargs for initialization or cluster procedure
 
         Returns:
             KMeans model
         """
-        self._result = self(x, k=k, centers=centers, **kwargs)
+        self._result = self(x, k=k, centers=centers, ids=ids, **kwargs)
         return self
 
-    def predict(self, x: Tensor, **kwargs) -> LongTensor:
+    def predict(self, x: Tensor, ids=None, **kwargs) -> LongTensor:
         """Predict the closest cluster each sample in X belongs to.
+
+        Prediction does not perform a randomized initialization, so ``ids``
+        is accepted for interface symmetry but has no effect here.
 
         Args:
             x: input features/coordinates (BS, N, D)
+            ids: optional identities (unused for assignment)
             **kwargs: additional kwargs for assignment procedure
 
         Returns:
@@ -322,6 +507,8 @@ class KMeans(nn.Module):
         """
         assert self.is_fitted
         x = self._check_x(x)
+        # accept (and ignore) identities so callers can pass them uniformly
+        self._resolve_ids(ids, kwargs)
         return self._assign(
             x, centers=self._result.centers[:, None, :, :], **kwargs
         ).squeeze(1)
@@ -331,6 +518,7 @@ class KMeans(nn.Module):
         x: Tensor,
         k: Optional[Union[LongTensor, Tensor, int]] = None,
         centers: Optional[Tensor] = None,
+        ids=None,
         **kwargs,
     ) -> LongTensor:
         """Compute cluster centers and predict cluster index for each sample.
@@ -340,22 +528,31 @@ class KMeans(nn.Module):
             k: optional batch of (possibly different)
                 numbers of clusters per instance (BS, )
             centers: optional batch of initial centers to use (BS, K, D)
+            ids: optional identities for identity based replay of the
+                randomized initialization (see :meth:`forward`)
             **kwargs: additional kwargs for initialization or cluster procedure
 
         Returns:
             batch tensor of cluster labels for each sample (BS, N)
 
         """
-        return self(x, k=k, centers=centers, **kwargs).labels
+        return self(x, k=k, centers=centers, ids=ids, **kwargs).labels
 
     @torch.no_grad()
-    def _center_init(self, x: Tensor, k: LongTensor, **kwargs) -> Tensor:
+    def _center_init(
+        self, x: Tensor, k: LongTensor, ids: Optional[list] = None, **kwargs
+    ) -> Tensor:
         """Wrapper to apply different methods for
-        initialization of initial centers (centroids)."""
+        initialization of initial centers (centroids).
+
+        If ``ids`` (a list of identity keys) is given, randomized init
+        methods draw from per-identity random streams, making the
+        initialization independent of the batch composition and order.
+        """
         if self.init_method == "rnd":
-            return self._init_rnd(x, k)
+            return self._init_rnd(x, k, ids=ids)
         elif self.init_method == "k-means++":
-            return self._init_plus(x, k)
+            return self._init_plus(x, k, ids=ids)
         else:
             raise ValueError(f"unknown initialization method: {self.init_method}.")
 
@@ -383,12 +580,15 @@ class KMeans(nn.Module):
             raise ValueError(f"unknown normalization type {normalize}.")
         return x
 
-    def _init_rnd(self, x: Tensor, k: LongTensor) -> Tensor:
+    def _init_rnd(self, x: Tensor, k: LongTensor, ids: Optional[list] = None) -> Tensor:
         """Choose k random nodes as initial centers.
 
         Args:
             x: (BS, N, D)
             k: (BS, )
+            ids: optional list of per-instance identity keys. If given, each
+                cloud samples its centers from a private random stream keyed
+                by its identity (see class documentation).
 
         Returns:
             centers: (BS, num_init, k, D)
@@ -396,6 +596,29 @@ class KMeans(nn.Module):
         """
         bs, n, d = x.size()
         k_max = torch.max(k).cpu().item()
+
+        if ids is not None:
+            # identity based replay: each cloud draws from its own stream and
+            # requests exactly its own number of centers, so both the draws
+            # and the amount of random state consumed depend only on the
+            # cloud itself (not on the batch's max k or composition)
+            gens = self._cloud_generators(ids, x.device)
+            probs = torch.empty(
+                (self.num_init, n), device=x.device, dtype=x.dtype
+            ).fill_(1 / n)
+            centers = torch.zeros(
+                (bs, self.num_init, k_max, d), dtype=x.dtype, device=x.device
+            )
+            for i in range(bs):
+                nc = int(k[i].item())
+                idx = torch.multinomial(
+                    probs,
+                    num_samples=nc,
+                    replacement=False,
+                    generator=gens[i],
+                )  # (num_init, nc)
+                centers[i, :, :nc] = x[i][idx]  # (num_init, nc, d)
+            return centers
 
         if self.seed is not None:
             # make random init reproducible independent of current iteration,
@@ -454,12 +677,18 @@ class KMeans(nn.Module):
         #
         # return torch.stack(centers).to(device)
 
-    def _init_plus(self, x: Tensor, k: LongTensor) -> Tensor:
+    def _init_plus(
+        self, x: Tensor, k: LongTensor, ids: Optional[list] = None
+    ) -> Tensor:
         """Choose initial centers via k-means++ method
 
         Args:
             x: (BS, N, D)
             k: (BS, )
+            ids: optional list of per-instance identity keys. If given, each
+                cloud runs the (unchanged) distance weighted sampling from a
+                private random stream keyed by its identity, so its init is
+                independent of batch position and composition.
 
         Returns:
             centers: (BS, num_init, k, D)
@@ -467,6 +696,14 @@ class KMeans(nn.Module):
         """
         bs, n, d = x.size()
         k_max = torch.max(k).cpu().item()
+
+        assert n > self.num_init, (
+            f"Number of samples must be larger than <num_init> "
+            f"but got {n} <= {self.num_init}"
+        )
+
+        if ids is not None:
+            return self._init_plus_ids(x, k, k_max, ids)
 
         if self.seed is not None:
             # make random init reproducible independent of current iteration,
@@ -481,10 +718,6 @@ class KMeans(nn.Module):
         centers = torch.empty((bsm, k_max, d), dtype=x.dtype, device=x.device)
 
         # select first center randomly
-        assert n > self.num_init, (
-            f"Number of samples must be larger than <num_init> "
-            f"but got {n} <= {self.num_init}"
-        )
         idx = torch.multinomial(
             torch.empty((bs, n), device=x.device, dtype=x.dtype).fill_(1 / n),
             num_samples=self.num_init,
@@ -513,9 +746,63 @@ class KMeans(nn.Module):
 
         return centers.view(bs, self.num_init, k_max, d)
 
+    def _init_plus_ids(
+        self, x: Tensor, k: LongTensor, k_max: int, ids: Sequence[bytes]
+    ) -> Tensor:
+        """k-means++ initialization with a private random stream per cloud.
+
+        Implements exactly the same sampling procedure as :meth:`_init_plus`
+        (uniform choice of the first center and distance squared weighted
+        choice of the remaining centers), but draws for each point cloud
+        from a generator seeded only by that cloud's identity. Each cloud
+        only draws as many centers as its own ``k`` (instead of the batch's
+        ``k_max``) and pads the remaining slots, so neither the draws nor the
+        consumed random state depend on the rest of the batch.
+        """
+        bs, n, d = x.size()
+        gens = self._cloud_generators(ids, x.device)
+        centers = torch.zeros(
+            (bs, self.num_init, k_max, d), dtype=x.dtype, device=x.device
+        )
+        uniform = torch.empty(n, device=x.device, dtype=x.dtype).fill_(1 / n)
+        for i in range(bs):
+            nc_total = int(k[i].item())
+            gen = gens[i]
+            x_i = x[i]  # (n, d)
+            x_3d = x_i.unsqueeze(0)  # (1, n, d)
+            idx = torch.multinomial(
+                uniform,
+                num_samples=self.num_init,
+                replacement=False,
+                generator=gen,
+            )  # (num_init,)
+            centers[i, :, 0] = x_i.gather(index=idx[:, None].expand(-1, d), dim=0)
+            msk = torch.zeros(
+                (self.num_init, n, nc_total), dtype=torch.bool, device=x.device
+            )
+            msk[torch.arange(self.num_init, device=x.device), idx, 0] = True
+            for nc in range(1, nc_total):
+                dist = self._pairwise_distance(
+                    x_3d, centers[i : i + 1, :, :nc]
+                ).view(self.num_init, n, nc)
+                pot = dist**2
+                pot[msk[:, :, :nc]] = 0
+                pot = pot.min(dim=-1).values
+                idx = torch.multinomial(pot, 1, generator=gen).view(self.num_init)
+                centers[i, :, nc] = x_i.gather(
+                    index=idx[:, None].expand(-1, d), dim=0
+                )
+                msk[torch.arange(self.num_init, device=x.device), idx, nc] = True
+        return centers
+
     @torch.no_grad()
     def _cluster(
-        self, x: Tensor, centers: Tensor, k: LongTensor, **kwargs
+        self,
+        x: Tensor,
+        centers: Tensor,
+        k: LongTensor,
+        ids: Optional[list] = None,
+        **kwargs,
     ) -> Tuple[Tensor, Tensor, Tensor, Union[Tensor, Any]]:
         """
         Run Lloyd's k-means algorithm.
@@ -524,6 +811,8 @@ class KMeans(nn.Module):
             x: (BS, N, D)
             centers: (BS, num_init, k_max, D)
             k: (BS, )
+            ids: optional list of per-instance identity keys for identity
+                based replay of any randomized step of the procedure.
 
         """
         if not isinstance(self.distance, LpDistance):
@@ -535,17 +824,41 @@ class KMeans(nn.Module):
         k_mask = k_max_range >= k[:, None]
         k_mask = k_mask[:, None, :].expand(bs, self.num_init, -1)
 
+        # With identity based replay each (instance, init) pair must converge
+        # on its own so its result does not depend on how long other instances
+        # in the batch keep iterating. ``done`` freezes already converged
+        # entries in place instead of stopping the whole batch.
+        done = torch.zeros((bs, self.num_init), dtype=torch.bool, device=x.device)
+        per_entry_stop = ids is not None and self.tol is not None
+
         for i in range(self.max_iter):
+            if per_entry_stop and done.all():
+                break
             centers[k_mask] = float("inf")
             old_centers = centers.clone()
             # get cluster assignments
             c_assign = self._assign(x, centers)
             # update cluster centers
-            centers = group_by_label_mean(x, c_assign, k_max_range)
+            new_centers = group_by_label_mean(x, c_assign, k_max_range)
+            if per_entry_stop:
+                # freeze entries which already converged in a previous step
+                new_centers[done] = old_centers[done]
+            centers = new_centers
             if self.tol is not None:
                 # calculate center shift
                 shift = self._calculate_shift(centers, old_centers, p=self.p_norm)
-                if (shift < self.tol).all():
+                if per_entry_stop:
+                    done = done | (shift < self.tol)
+                    if done.all():
+                        if self.verbose:
+                            print(
+                                f"Full batch converged at iteration "
+                                f"{i+1}/{self.max_iter} "
+                                f"with center shifts = "
+                                f"{shift.view(-1, self.num_init).mean(-1)}."
+                            )
+                        break
+                elif (shift < self.tol).all():
                     if self.verbose:
                         print(
                             f"Full batch converged at iteration "
